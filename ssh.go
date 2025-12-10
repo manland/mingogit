@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"strings"
 
@@ -109,12 +110,6 @@ func (srv *sshServer) newSession(ch ssh.Channel, reqc <-chan *ssh.Request, pseud
 }
 
 func (session *sshSession) handle() {
-	go func() {
-		buff := make([]byte, 1024)
-		for n, err := session.ch.Stderr().Read(buff); err != nil && n > 0; {
-			fmt.Println(fmt.Sprintf("LOG:%s", buff[:n]))
-		}
-	}()
 	for req := range session.reqc {
 		switch req.Type {
 		case "env":
@@ -143,18 +138,44 @@ func (session *sshSession) handle() {
 			defer ld.Close()
 
 			backend := gitbackend.NewBackend(ld)
+			backend.ReceivePack = true
 
 			gitReq := packp.GitProtoRequest{
 				RequestCommand: cmd,
 				Pathname:       "",
 				ExtraParams:    []string{"version=1"},
 			}
-			backend.ServeTCP(session.ctx, session.ch, &gitReq)
 
+			backend.ServeTCP(session.ctx, &ReadWriteNopCloser{source: session.ch}, &gitReq)
+			if err := req.Reply(true, nil); err != nil {
+				fmt.Println("req reply error receive pack", err)
+			}
+			b := ssh.Marshal(struct{ Value uint32 }{0})
+			session.ch.SendRequest("exit-status", false, b)
+			session.ch.CloseWrite()
+			session.ch.Close()
+		case "auth-agent-req@openssh.com":
+			if req.WantReply {
+				req.Reply(true, nil)
+			}
 		default:
 			fmt.Println("type unknown")
 		}
 	}
-	session.ch.CloseWrite()
-	session.ch.Close()
+}
+
+type ReadWriteNopCloser struct {
+	source io.ReadWriteCloser
+}
+
+func (s *ReadWriteNopCloser) Read(p []byte) (n int, err error) {
+	return s.source.Read(p)
+}
+
+func (s *ReadWriteNopCloser) Write(p []byte) (n int, err error) {
+	return s.source.Write(p)
+}
+
+func (s *ReadWriteNopCloser) Close() error {
+	return nil
 }
